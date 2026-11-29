@@ -2,7 +2,9 @@
 
 给手机游戏 **《300大作战》** 用的补丁安装工具。通过 **Shizuku**（无线调试 / root 启动均可）或**设备 root** 直接写入游戏的 `Android/data/<包名>/files`，带原版备份与一键回滚。
 
-当前版本：**v3.15.4**（versionCode 40）
+当前版本：**v3.16.1**（versionCode 42）
+
+> 最新本地版下载：[patchtool-lite-v3.16.1.apk](dist/patchtool-lite-v3.16.1.apk)（纯本地、无联网、无统计）
 
 > 本版为**纯本地版**：不申请 `INTERNET` 与 `ACCESS_NETWORK_STATE` 权限，不含在线补丁按钮、WebView 在线中心或任何第三方补丁站点地址。
 > 所有补丁都由你手动放进 `补丁存放位置（zip）/` 后安装。

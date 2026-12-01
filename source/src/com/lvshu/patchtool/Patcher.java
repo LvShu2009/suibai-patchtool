@@ -200,9 +200,9 @@ final class Patcher {
      * @param selfCheck 是否额外用旧算法抽 50 条，写到 <outFile>.chk 供 App 比对
      */
     static String buildCabIndexScript(String gameStr, File outFile, boolean selfCheck) {
-        // v3.13：游戏资源就在 files 下的 data 与 flies 两个目录，建表时一起扫。
+        // v3.14.3：游戏资源只在 files/data 下。files/flies 与 files/files 都是历史误建
+        // （删掉后游戏正常启动、游戏内“修复资源”也不会重建），建表不再扫它们。
         String rootData = gameStr + "/data";
-        String rootFlies = gameStr + "/flies";
         String out = esc(outFile.getAbsolutePath());
         String chk = esc(outFile.getAbsolutePath() + ".chk");
 
@@ -210,10 +210,9 @@ final class Patcher {
         sb.append("#!/system/bin/sh\n");
         sb.append("# 酸败补丁助手 —— 建 CAB 索引（快速版）\n");
         sb.append("G1='").append(esc(rootData)).append("'\n");
-        sb.append("G2='").append(esc(rootFlies)).append("'\n");
         sb.append("O='").append(out).append("'\n");
         sb.append("CHK='").append(chk).append("'\n");
-        sb.append("if [ ! -d \"$G1\" ] && [ ! -d \"$G2\" ]; then echo \"[$(date '+%H:%M:%S')] [索引] ✗ 目录都不存在: $G1 / $G2\"; exit 3; fi\n");
+        sb.append("if [ ! -d \"$G1\" ]; then echo \"[$(date '+%H:%M:%S')] [索引] ✗ 目录不存在: $G1\"; exit 3; fi\n");
         // 【双通道兼容】root 与 Shizuku(uid=2000) 都要能跑。
         //   • 索引目录若由对方身份创建，本身份可能写不进去 → 先测目录可写，再强制删旧文件。
         //   • 旧版只用 ": > $O"，在文件属主是 root 时 Shizuku 清空会静默失败，
@@ -227,10 +226,13 @@ final class Patcher {
         sb.append(": > \"$CHK\" 2>/dev/null\n");
         sb.append("L=\"$O.list\"\n");
         sb.append("rm -f \"$L\" 2>/dev/null\n");
-        sb.append("echo \"[$(date '+%H:%M:%S')] [索引] 身份 uid=$(id -u)  扫描根 $G1 $G2\"\n");
+        sb.append("echo \"[$(date '+%H:%M:%S')] [索引] 身份 uid=$(id -u)  扫描根 $G1\"\n");
+        // 无原生扫描版：直接走 shell 管线（ERR 需在管线使用前定义）。
+        sb.append("ERR=\"$O.err\"\n");
+        sb.append(": > \"$ERR\" 2>/dev/null\n");
         // 必须 find -print0 与后续 tr '\000' '\n' 配对；两个目录各自扫，追加到同一份清单。
         // 若 find 用换行而后续按 \0 切，整份清单会被当成一个超长文件名，瞬间“扫完”且产出 0 行。
-        sb.append("for g in \"$G1\" \"$G2\"; do [ -d \"$g\" ] && find \"$g\" -type f -name '*.assetbundle' -print0 2>/dev/null; done > \"$L\"\n");
+        sb.append("find \"$G1\" -type f -name '*.assetbundle' -print0 2>/dev/null > \"$L\"\n");
         sb.append("TOTAL=$(tr -cd '\\000' < \"$L\" | wc -c | tr -d ' ')\n");
         sb.append("echo \"[$(date '+%H:%M:%S')] [索引] 待扫描 $TOTAL 个 .assetbundle\"\n");
         sb.append("if [ \"$TOTAL\" = \"0\" ]; then echo \"[$(date '+%H:%M:%S')] [索引] ✗ 一个文件都没找到\"; rm -f \"$L\"; exit 4; fi\n");
@@ -247,8 +249,6 @@ final class Patcher {
         //   这正是“3 秒扫完、产出 0 行”的真正原因。
         // 不加 -P 时 xargs 行为正常（probe.log: 1288 个 → 31s，完整处理）。
         // 错误流向导：以后扫描失败能看到真实原因（以前 stderr 全丢 /dev/null）。
-        sb.append("ERR=\"$O.err\"\n");
-        sb.append(": > \"$ERR\" 2>/dev/null\n");
         // 【v3.9】彻底不用 xargs。toybox 的 xargs 在本机实测会静默截断
         // （26218 个只处理 360 个，退出码 0、stderr 为空），无论是否带 -P。
         // 改成 find -print0 | tr '\0' '\n' | while read 逐条处理。
@@ -291,11 +291,11 @@ final class Patcher {
         }
         sb.append("GOT=$(wc -l < \"$O\" | tr -d ' ')\n");
         sb.append("rm -f \"$L\"\n");
-        sb.append("echo \"[$(date '+%H:%M:%S')] [索引] 扫描结束：共 $TOTAL 个，命中 $GOT 条\"\n");
+        sb.append("echo \"[$(date '+%H:%M:%S')] [索引] 扫描结束：共 ${TOTAL:-0} 个，命中 $GOT 条\"\n");
         // 完整性校验：每个文件最多 1 条，结果远少于文件数说明扫描被截断。
         // （2026-11-07 的 -P 并行就是这种情况：退出码 0、无报错，26218 个只出 360 条）
-        sb.append("if [ \"$TOTAL\" -gt 1000 ] && [ \"$GOT\" -lt $((TOTAL / 2)) ]; then\n");
-        sb.append("  echo \"[$(date '+%H:%M:%S')] [索引] ✗ 结果异常偏少（$GOT/$TOTAL），扫描可能被截断\"\n");
+        sb.append("if [ \"${TOTAL:-0}\" -gt 1000 ] && [ \"$GOT\" -lt $(( ${TOTAL:-0} / 2 )) ]; then\n");
+        sb.append("  echo \"[$(date '+%H:%M:%S')] [索引] ✗ 结果异常偏少（$GOT/${TOTAL:-0}），扫描可能被截断\"\n");
         sb.append("fi\n");
         // 【关键】结果转存到 App 私有目录。
         //
@@ -342,22 +342,129 @@ final class Patcher {
             }
             // ISO-8859-1 把每个字节 1:1 映成 char，不会因编码把 ASCII 弄丢
             String s = new String(buf, 0, n, java.nio.charset.Charset.forName("ISO-8859-1"));
-            int i = s.indexOf("CAB-");
-            while (i >= 0) {
-                int e = i + 4;
-                while (e < s.length() && isHexChar(s.charAt(e))) e++;
-                // 【v3.12.1】必须与索引一致的 32 位长度。
-                // 旧版返回全部连续十六进制字符，若 CAB 后面紧跟十六进制字节会多几位，
-                // 与索引里 32 位的 key 对不上，同名消歧直接失效。
-                if (e - i - 4 >= 32) return s.substring(i, i + 4 + 32);
-                if (e - i - 4 >= 20) return s.substring(i, e);
-                i = s.indexOf("CAB-", i + 4);
+            String cab = cabFromText(s);
+            if (cab != null) return cab;
+            // 【关键修复】前 8K 只有 archive:/ 依赖、没有裸 CAB 时（补丁包常见——
+            // 自身 CAB 在文件尾部，如 322_0 在 170 万字节处），读全文再找。
+            // 游戏文件头部即有裸 CAB，第一行就返回，绝不走这里，建表性能不受影响。
+            long size = f.length();
+            if (size > n) {
+                try {
+                    java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream((int) Math.min(size, 64L * 1024 * 1024));
+                    byte[] chunk = new byte[81920];
+                    int r2;
+                    while ((r2 = in.read(chunk)) > 0) all.write(chunk, 0, r2);
+                    return cabFromText(new String(all.toByteArray(), java.nio.charset.Charset.forName("ISO-8859-1")));
+                } catch (Throwable ignored) {
+                    return cab;
+                }
             }
+            return cab;
         } catch (Throwable ignored) {
         } finally {
             closeQuietly(in);
         }
         return null;
+    }
+
+    /** 取首个"裸 CAB-"（跳过 archive:/ 依赖引用）。保持原文大小写，与 shell 索引一致。 */
+    private static String cabFromText(String s) {
+        int i = s.indexOf("CAB-");
+        while (i >= 0) {
+            int e = i + 4;
+            while (e < s.length() && isHexChar(s.charAt(e))) e++;
+            // archive:/CAB-xxx 是对其它 bundle 的依赖引用，不是本文件身份，跳过。
+            boolean isArchiveRef = i >= 9 && s.regionMatches(true, i - 9, "archive:/", 0, 9);
+            if (!isArchiveRef) {
+                // v3.12.1 锁定 32 位，与 shell 索引 CAB-[0-9a-fA-F]{32} 完全一致。
+                if (e - i - 4 >= 32) return s.substring(i, i + 4 + 32);
+                if (e - i - 4 >= 20) return s.substring(i, e);
+            }
+            i = s.indexOf("CAB-", i + 4);
+        }
+        return null;
+    }
+
+    /**
+     * 生成「把游戏目录里的热更清单摊平」的 shell 脚本（v3.14.2）。
+     *
+     * 直接读游戏里的 local_assetslist.json / server_assetslist.json，不导出副本。
+     * 输出每行一个相对路径，交给 loadManifest 按补丁文件名过滤。
+     * 清单里只有 path/md5/size 等字段，用 grep 取 path 比整包 JSON 解析省内存。
+     */
+    static String buildManifestScript(String gameStr, File out) {
+        String q = shQuote(out.getAbsolutePath());
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/system/bin/sh\n");
+        sb.append(": > ").append(q).append("\n");
+        sb.append("for f in ").append(shQuote(gameStr + "/local_assetslist.json")).append(" ")
+                .append(shQuote(gameStr + "/server_assetslist.json")).append("; do\n");
+        sb.append("  [ -f \"$f\" ] || continue\n");
+        // 取 "path": "xxx" 里的 xxx；按双引号切第 4 段，避开正则转义
+        sb.append("  grep -a -o '\"path\"[[:space:]]*:[[:space:]]*\"[^\"]*\"' \"$f\" 2>/dev/null")
+                .append(" | cut -d'\"' -f4 >> ").append(q).append("\n");
+        sb.append("done\n");
+        sb.append("exit 0\n");
+        return sb.toString();
+    }
+
+    /**
+     * 把清单摊平表按「补丁里的文件名」过滤成 name → 路径列表（v3.14.2）。
+     * 只保留补丁用得到的名字，74k 行不会全塞进内存。
+     */
+    static java.util.Map<String, java.util.List<String>> loadManifest(File tsv,
+                                                                     java.util.Set<String> wanted) {
+        java.util.Map<String, java.util.List<String>> map =
+                new java.util.HashMap<String, java.util.List<String>>();
+        if (tsv == null || !tsv.isFile() || wanted == null || wanted.isEmpty()) return map;
+        java.io.BufferedReader r = null;
+        try {
+            r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(tsv), "UTF-8"));
+            String line;
+            while ((line = r.readLine()) != null) {
+                line = line.trim();
+                if (line.length() == 0 || line.charAt(0) == '#') continue;
+                int cut = line.lastIndexOf('/');
+                String name = cut < 0 ? line : line.substring(cut + 1);
+                if (!wanted.contains(name)) continue;
+                java.util.List<String> l = map.get(name);
+                if (l == null) {
+                    l = new java.util.ArrayList<String>(2);
+                    map.put(name, l);
+                }
+                if (!l.contains(line)) l.add(line);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            closeQuietly(r);
+        }
+        return map;
+    }
+
+    /**
+     * 清单映射（v3.14.2）：用清单反查「补丁文件名 → 游戏相对路径」。
+     *
+     * 规则（按用户要求）：
+     *   • 清单里该文件名只对应 1 条路径才采纳；对应多条（同名不同路径）整级跳过，交给 CAB；
+     *   • 采纳前必须存在性校验 + 与补丁文件 CAB 一致，任一不通过就退回下一级，不写盘。
+     */
+    private static String manifestHit(String name,
+                                      java.util.Map<String, java.util.List<String>> manifest,
+                                      java.util.Set<String> all, File gameFiles, String srcCab) {
+        if (manifest == null || all == null || gameFiles == null || srcCab == null) return null;
+        java.util.List<String> paths = manifest.get(name);
+        if (paths == null || paths.size() != 1) return null;   // 无条目 / 同名多路径 → 走 CAB
+        String cand = paths.get(0);
+        String rel = null;
+        if (all.contains(cand)) {
+            rel = cand;
+        } else if (all.contains("data/android/" + cand)) {
+            rel = "data/android/" + cand;                      // 清单路径相对 android 根时兜一层
+        }
+        if (rel == null) return null;
+        String cab = cabOfFile(new File(gameFiles, rel));
+        return (cab != null && cab.equalsIgnoreCase(srcCab)) ? rel : null;
     }
 
     /**
@@ -390,6 +497,10 @@ final class Patcher {
     /**
      * 说明 / 预览类文件：不是游戏资源，定位不到时就别往游戏目录里塞。
      * 反和谐开关 localmode.txt 是游戏真需要的，留个例外。
+     *
+     * v3.15.3：mp4/mp3/m4a/ogg/wav/flac/aac/mkv/avi/mpg 这些音视频是游戏正儿八经的资源
+     * （data/android/texture/GameCover.mp4 就是原版启动封面），不再算侧文件；
+     * 侧文件也只管「游戏里根本没有这个精确路径」的情况，游戏里确实存在的照常覆盖。
      */
     private static boolean isSideFile(String rel) {
         String n = rel.toLowerCase(Locale.ROOT);
@@ -397,11 +508,20 @@ final class Patcher {
                 || n.endsWith(".gif") || n.endsWith(".webp") || n.endsWith(".bmp")
                 || n.endsWith(".md") || n.endsWith(".htm") || n.endsWith(".html")
                 || n.endsWith(".url") || n.endsWith(".log") || n.endsWith(".pdf")
-                || n.endsWith(".rar") || n.endsWith(".7z") || n.endsWith(".mp4")) {
+                || n.endsWith(".rar") || n.endsWith(".7z")) {
             return true;
         }
+        if (isAvMedia(n)) return false;
         if (n.endsWith(".txt")) return !n.endsWith("localmode.txt");
         return false;
+    }
+
+    /** 音视频：游戏资源类型，一律不按「说明文件」处理。 */
+    private static boolean isAvMedia(String n) {
+        return n.endsWith(".mp4") || n.endsWith(".mp3") || n.endsWith(".m4a")
+                || n.endsWith(".ogg") || n.endsWith(".wav") || n.endsWith(".flac")
+                || n.endsWith(".aac") || n.endsWith(".mkv") || n.endsWith(".avi")
+                || n.endsWith(".mpg") || n.endsWith(".mov");
     }
 
 
@@ -411,6 +531,8 @@ final class Patcher {
         final String srcRel;
         /** true = 游戏里没有这个资源，按精确路径新建（只有精确路径允许新建）。 */
         boolean isNew;
+        /** 定位方式（精确路径 / 同名唯一 / 清单映射 / 同名多个+CAB），只用于日志。 */
+        String how;
         final java.util.List<String> dstRels = new java.util.ArrayList<String>();
         Target(String srcRel) {
             this.srcRel = srcRel;
@@ -451,7 +573,7 @@ final class Patcher {
     /**
      * 把补丁包里的路径归一成「游戏 files 下的真实相对路径」（v3.13）。
      *
-     * 关键：不能无脑把 flies 剥光——游戏里 files/flies 是真实目录，
+     * 注意（v3.14.3）：flies 不是真实目录，下面只是通用的重复前缀处理；
      * 包里多写一层时只剥「多余的那一层」，保留最内层真实目录：
      *   flies/flies/data/...  → 剥掉重复的第一层 → flies/data/...（落到第二层 flies）
      *   李白/data/...          → 剥掉作者的包装目录   → data/...
@@ -492,22 +614,30 @@ final class Patcher {
     }
 
     /**
-     * 定位：① 精确路径 → ② 同名唯一 → ③ 同名多个+CAB 双条件校验（可一源多目标）。
+     * 定位（v3.14.2）：
+     *   ① 精确路径（含逐级剥皮）
+     *   ② 同名唯一
+     *   ③ 清单映射（清单里该名字唯一、路径存在、CAB 一致才采纳）
+     *   ④ 同名多个 + CAB 双条件校验（可一源多目标）
      *
      * 规则（按用户要求）：
      *   • 同名 + CAB 也相同 → 确认是同一个资源，装。若有多个则全部装（游戏复用）。
      *   • 同名 + CAB 不同  → 不是目标，不装。
-     *   • 不同名          → 不装。
-     *   • 绝不猜。
+     *   • 清单里同名多路径 → 跳过清单，交给 CAB，不猜。
+     *   • 绝不用「名字像」猜。
      *
      * @param cabMap 游戏 CAB → 相对路径列表；null 表示本次未建表
      * @param srcCab 补丁源文件的 CAB，可为 null
+     * @param manifest 清单映射：文件名 → 清单里的相对路径列表；null / 空表示没有清单
+     * @param gameFiles 游戏 files 目录，用于读候选文件的 CAB（可为 null）
      */
     static Target locateTarget(String rel, java.util.List<String> gameRels,
                                java.util.Set<String> all,
                                java.util.Map<String, java.util.List<String>> byName,
                                java.util.Map<String, java.util.List<String>> cabMap,
-                               String srcCab) {
+                               String srcCab,
+                               java.util.Map<String, java.util.List<String>> manifest,
+                               File gameFiles) {
         String name = rel.substring(rel.lastIndexOf('/') + 1);
 
         // ① 精确路径（含逐级剥皮）：只装路径指定的那一个
@@ -515,6 +645,7 @@ final class Patcher {
         if (exact != null) {
             Target t = new Target(rel);
             t.dstRels.add(exact);
+            t.how = "精确路径";
             return t;
         }
 
@@ -524,12 +655,24 @@ final class Patcher {
         }
 
         java.util.List<String> same = byName.get(name);
-        if (same == null || same.isEmpty()) return null;
+        String mHit = manifestHit(name, manifest, all, gameFiles, srcCab);
+
+        // 游戏里没有同名的：只能是清单反查（改名 / 挪目录）
+        if (same == null || same.isEmpty()) {
+            if (mHit != null) {
+                Target t = new Target(rel);
+                t.dstRels.add(mHit);
+                t.how = "清单映射";
+                return t;
+            }
+            return null;
+        }
 
         // ② 同名唯一：不用 CAB 也能定
         if (same.size() == 1) {
             Target t = new Target(rel);
             t.dstRels.add(same.get(0));
+            t.how = "同名唯一";
             return t;
         }
 
@@ -540,13 +683,23 @@ final class Patcher {
                 java.util.List<String> paths = cabMap.get(srcCab);
                 if (paths != null && paths.contains(cand)) verified.add(cand);
             }
-            if (verified.isEmpty()) return null;   // CAB 全不同 → 不是目标
+            if (!verified.isEmpty()) {
+                Target t = new Target(rel);
+                t.dstRels.addAll(verified);             // 可能多个 → 全装
+                t.how = "同名多个+CAB";
+                return t;
+            }
+        }
+
+        // ④ CAB 判不了时，清单唯一命中（已过存在性 + CAB 校验）才采纳
+        if (mHit != null) {
             Target t = new Target(rel);
-            t.dstRels.addAll(verified);             // 可能多个 → 全装
+            t.dstRels.add(mHit);
+            t.how = "清单映射";
             return t;
         }
 
-        return null;   // 无 CAB 表 → 不猜
+        return null;   // 都不确定 → 不猜
     }
 
     /**
@@ -570,11 +723,17 @@ final class Patcher {
                           java.util.Map<String, java.util.List<String>> cabMap,
                           java.util.List<String> skipped,
                           Progress progress, java.util.List<String> report,
-                          java.util.Set<String> gameRoots, Confirm confirm) {
+                          java.util.Set<String> gameRoots, File manifestTsv,
+                          File gameFiles, Confirm confirm) {
         java.util.Set<String> all = new java.util.HashSet<String>(gameRels);
         java.util.Map<String, java.util.List<String>>[] idx = buildIndex(gameRels);
         java.util.List<String> rels = new java.util.ArrayList<String>();
         walk(stage, "", rels);
+
+        // 清单映射：只留补丁用得到的文件名，避免 74k 行全塞内存
+        java.util.Set<String> wanted = new java.util.HashSet<String>();
+        for (String rel : rels) wanted.add(rel.substring(rel.lastIndexOf('/') + 1));
+        java.util.Map<String, java.util.List<String>> manifest = loadManifest(manifestTsv, wanted);
         int miss = 0;
         int i = 0;
         java.util.List<Target> plan = new java.util.ArrayList<Target>();
@@ -589,7 +748,7 @@ final class Patcher {
             // v3.14：游戏里真有的游戏文本（根目录 localmode.txt / serverlist*.txt、
             // LocalSetting.txt，或 data/flies 下的 txt）算资源，按精确路径照装；
             // 作者的 说明.txt / 安装说明.txt 即使同名也不当资源。
-            if (isSideFile(rel) && !isGameTextResource(rel, all)) {
+            if (isSideFile(rel) && !isGameTextResource(rel, all) && !all.contains(rel)) {
                 miss++;
                 if (report != null) report.add("✗ 跳过（说明/预览文件）：" + name);
                 if (skipped != null) skipped.add(name + "（说明文件）");
@@ -602,10 +761,14 @@ final class Patcher {
                 srcCab = cabOfFile(new File(stage, rel));
             }
 
-            Target t = locateTarget(rel, gameRels, all, idx[0], cabMap, srcCab);
+            if (srcCab == null && !manifest.isEmpty()) {
+                // 非 ab 文件也允许走清单映射（清单里也有 .bin / .json 这类）
+                if (!rel.toLowerCase(Locale.ROOT).endsWith(".assetbundle")) srcCab = null;
+            }
+            Target t = locateTarget(rel, gameRels, all, idx[0], cabMap, srcCab, manifest, gameFiles);
 
             // 精确路径在游戏里找不到 → 按归一化路径新建（不依赖清单与 CAB），
-            // 等汇总弹窗确认后再写盘。重复前缀只剥多余那层，真实 flies 会保留。
+            // 等汇总弹窗确认后再写盘。重复前缀只剥多余那层。
             if (t == null) {
                 String newRel = normalizedRel(rel, gameRoots);
                 if (newRel != null && canCreateNew(newRel, gameRoots)) {
@@ -726,7 +889,8 @@ final class Patcher {
                 report.add("    已将 " + t.srcRel + " 移动到 " + t.dstRels.get(0));
             } else {
                 String extra = t.dstRels.size() > 1 ? ("（共 " + t.dstRels.size() + " 处复用，全部替换）") : "";
-                report.add("✓ " + t.srcRel + " → " + t.dstRels.get(0) + extra);
+                String how = t.how == null ? "" : "（" + t.how + "）";
+                report.add("✓ " + t.srcRel + " → " + t.dstRels.get(0) + how + extra);
                 for (int k = 1; k < t.dstRels.size(); k++) {
                     report.add("    另：" + t.dstRels.get(k));
                 }
@@ -1036,6 +1200,82 @@ final class Patcher {
     }
 
     /**
+     * 单补丁回滚：只把「补丁清单」里列出的相对路径从原版备份拷回游戏目录。
+     * 与 buildRestoreScript 的区别：只还原指定文件，不动其他补丁写的文件。
+     *
+     * @param rels 该补丁安装时写入的游戏内相对路径列表
+     */
+    static String buildRestoreOneScript(File gameFiles, File backupDir, File logFile,
+                                        boolean directDataPaths, java.util.List<String> rels) {
+        String dstPublic = gameFiles.getAbsolutePath();
+        String dst = esc(directDataPaths ? toDirectPath(dstPublic) : dstPublic);
+        String pub = directDataPaths ? esc(dstPublic) : "";
+        String bk = esc(directDataPaths ? toDirectPath(backupDir.getAbsolutePath()) : backupDir.getAbsolutePath());
+        String log = esc(directDataPaths ? toDirectPath(logFile.getAbsolutePath()) : logFile.getAbsolutePath());
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/system/bin/sh\n");
+        sb.append("# 酸败补丁助手 —— 单补丁回滚\n");
+        sb.append("LOG='").append(log).append("'\n");
+        sb.append("DST='").append(dst).append("'\n");
+        sb.append("PUB='").append(pub).append("'\n");
+        sb.append("BK='").append(bk).append("'\n");
+        sb.append("exec >>\"$LOG\" 2>&1\n");
+        sb.append("echo \"[$(date '+%Y-%m-%d %H:%M:%S')] === 单补丁回滚（").append(rels.size()).append(" 个文件） ===\"\n");
+        sb.append("echo \"[$(date '+%H:%M:%S')] 还原到: $DST (uid=$(id -u))\"\n");
+        sb.append("echo \"[$(date '+%H:%M:%S')] 备份来源: $BK\"\n");
+        sb.append("if [ ! -d \"$DST\" ] && [ -n \"$PUB\" ] && [ -d \"$PUB\" ]; then DST=\"$PUB\"; fi\n");
+        sb.append("OWNER=$(stat -c '%u:%g' \"$DST\" 2>/dev/null)\n");
+        sb.append("mkd() { mkdir -p \"$1\" && return 0; sleep 0.4; mkdir -p \"$1\" && return 0; sleep 1; mkdir -p \"$1\"; }\n");
+        sb.append("put() { cp -f \"$1\" \"$2\" && return 0; sleep 0.4; cp -f \"$1\" \"$2\" && return 0; sleep 1; cp -f \"$1\" \"$2\"; }\n");
+        sb.append("cks() { cksum \"$1\" 2>/dev/null | awk '{print $1\" \"$2}'; }\n");
+        sb.append("look() { awk -F'\t' -v k=\"$1\" '$1==k{print $2\" \"$3; exit}' \"$BKM\" 2>/dev/null; }\n");
+        sb.append("BKM=\"$BK/.manifest.tsv\"\n");
+        sb.append("if [ ! -d \"$DST\" ]; then echo \"[$(date '+%H:%M:%S')] ✗ 游戏目录不存在: $DST\"; exit 3; fi\n");
+        sb.append("if [ ! -d \"$BK\" ]; then echo \"[$(date '+%H:%M:%S')] ✗ 备份目录不存在: $BK\"; exit 4; fi\n");
+        sb.append("if ! touch \"$DST/.w_preflight\" 2>/dev/null; then echo \"[$(date '+%H:%M:%S')] ✗ 游戏目录当前不可写（挂载点失效），已中止，什么都没改: $DST\"; echo \"  处理：重启手机 / 重开 Shizuku 后重试\"; exit 7; fi; rm -f \"$DST/.w_preflight\" 2>/dev/null\n");
+        sb.append("n=0; ok=0; bad=0; sk=0; miss=0\n");
+        sb.append("do_one() {\n");
+        sb.append("  rel=\"$1\"\n");
+        sb.append("  f=\"$BK/$rel\"; d=\"$DST/$rel\"\n");
+        sb.append("  if [ ! -f \"$f\" ]; then echo \"[$(date '+%H:%M:%S')] ⚠ 这个文件没有原版备份，跳过（可能安装时游戏里本就没有）: $rel\"; miss=$((miss+1)); return; fi\n");
+        sb.append("  case \"$rel\" in *.txt|*.TXT|*.md|*.MD) echo \"[$(date '+%H:%M:%S')] ℹ 说明文件不还原: $rel\"; sk=$((sk+1)); return;; esac\n");
+        sb.append("  n=$((n+1))\n");
+        sb.append("  have=$(look \"$rel\"); cur=$(cks \"$f\")\n");
+        sb.append("  if [ -n \"$have\" ] && [ \"$have\" != \"$cur\" ]; then\n");
+        sb.append("    echo \"[$(date '+%H:%M:%S')] ⚠ 校验不符，已跳过（防止覆盖成错的文件）: $rel\"\n");
+        sb.append("    bad=$((bad+1)); return\n");
+        sb.append("  fi\n");
+        sb.append("  mkd \"${d%/*}\" 2>/dev/null\n");
+        sb.append("  if put \"$f\" \"$d\"; then\n");
+        sb.append("    [ -n \"$OWNER\" ] && chown \"$OWNER\" \"$d\" 2>/dev/null\n");
+        sb.append("    chmod 0664 \"$d\" 2>/dev/null\n");
+        sb.append("    echo \"[$(date '+%H:%M:%S')] ✓ 已还原 $rel\"\n");
+        sb.append("    ok=$((ok+1))\n");
+        sb.append("  else\n");
+        sb.append("    echo \"[$(date '+%H:%M:%S')] ✗ 还原失败: $rel\"\n");
+        sb.append("    bad=$((bad+1))\n");
+        sb.append("  fi\n");
+        sb.append("}\n");
+        // 把 rels 直接写成脚本里的 heredoc，避免依赖外部清单文件
+        sb.append("LIST=\"$BK/.one_list_$$\"\n");
+        sb.append("cat > \"$LIST\" <<'__LVshuEOF__'\n");
+        for (String rel : rels) {
+            sb.append(rel.replace("\r", "").replace("\n", "")).append('\n');
+        }
+        sb.append("__LVshuEOF__\n");
+        sb.append("while IFS= read -r rel; do\n");
+        sb.append("  [ -z \"$rel\" ] && continue\n");
+        sb.append("  do_one \"$rel\"\n");
+        sb.append("done < \"$LIST\"\n");
+        sb.append("rm -f \"$LIST\" 2>/dev/null\n");
+        sb.append("echo \"[$(date '+%Y-%m-%d %H:%M:%S')] --- 单补丁回滚结束：还原 $ok 个，跳过 $sk 个，无备份 $miss 个，失败 $bad 个\"\n");
+        sb.append("if [ \"$bad\" -gt 0 ]; then echo \"[$(date '+%H:%M:%S')] ⚠ 有 $bad 个文件没还原成功\"; exit 8; fi\n");
+        sb.append("exit 0\n");
+        return sb.toString();
+    }
+
+    /**
      * 官方反和谐：只需要在游戏 files 下存在一个空的 localmode.txt。
      * 这个脚本只做这一件事（幂等：已存在就只报告）。
      */
@@ -1182,7 +1422,7 @@ final class Patcher {
 
     /**
      * 说明/预览文件里，少数是真的游戏文本资源：根目录的 localmode.txt、serverlist*.txt、
-     * LocalSetting.txt，以及 data/flies 目录里出现的 txt。
+     * LocalSetting.txt，以及 data 目录里出现的 txt。
      *
      * 只有「游戏里已经存在」且名字对得上这几类的才算资源——
      * 作者写的 说明.txt / 安装说明.txt 即使在游戏里同名，也不会被当成资源盖上去。
@@ -1222,6 +1462,19 @@ final class Patcher {
         }
     }
 
+    /**
+     * 历史误建的一级目录（v3.14.3）。
+     *
+     * files 下再出现 files、以及 flies，都不是游戏官方结构：删掉后游戏正常启动，
+     * 游戏内“修复资源”也不会重建。它们只会把索引撑大、把同名候选搅浑，
+     * 所以扫描、匹配、新建三处一律排除。
+     */
+    static boolean isMisBuiltRoot(String name) {
+        if (name == null) return false;
+        return name.equalsIgnoreCase("files") || name.equalsIgnoreCase("flies")
+                || name.equalsIgnoreCase("assets") || name.equalsIgnoreCase("android");
+    }
+
     private static String esc(String path) {
         return path.replace("'", "'\\''");
     }
@@ -1241,14 +1494,14 @@ final class Patcher {
     /**
      * 生成「列游戏资源清单」的 shell 脚本（v3.14）。
      *
-     * data、flies 两个目录全量 + files 根目录一层的文件。
-     * localmode.txt、server_assetslist.json 这类就放在根目录，只扫两个子目录会把它们漏掉，
+     * data 目录全量 + files 根目录一层的文件（v3.14.3 起不再扫 flies）。
+     * localmode.txt、server_assetslist.json 这类就放在根目录，只扫 data 会把它们漏掉，
      * 定位时就误判成「游戏里没有」。
      */
     static String buildGameRelScript(String gameStr, File idxFile) {
         String q = shQuote(idxFile.getAbsolutePath());
         return "#!/system/bin/sh\n"
-                + "for d in " + shQuote(gameStr + "/data") + " " + shQuote(gameStr + "/flies")
+                + "for d in " + shQuote(gameStr + "/data")
                 + "; do [ -d \"$d\" ] && find \"$d\" -type f 2>/dev/null; done > " + q + "\n"
                 + "for f in " + shQuote(gameStr) + "/*; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done >> " + q + "\n";
     }

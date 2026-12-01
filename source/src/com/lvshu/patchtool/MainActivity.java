@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -93,13 +94,39 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final StringBuilder logBuf = new StringBuilder();
+    // 日志刷新节流：安装时日志刷得飞快，逐行 setText(整段) 会卡住主线程。
+    // 改成合并刷新——最多每 120ms 真正 setText 一次，避免上滑查看时卡顿。
+    private final Runnable logFlush = new Runnable() {
+        @Override public void run() {
+            logFlushPending = false;
+            try {
+                // 记录刷新前用户是否停在底部；setText 后只在原本贴底时才跟随到底
+                boolean wasAtBottom = true;
+                if (logScroll != null) {
+                    View child = logScroll.getChildAt(0);
+                    if (child != null) {
+                        int diff = child.getMeasuredHeight()
+                                - logScroll.getHeight() - logScroll.getScrollY();
+                        wasAtBottom = diff <= dp(40);
+                    }
+                }
+                tvLog.setText(logBuf.toString());
+                if (logScroll != null && wasAtBottom) {
+                    logScroll.fullScroll(View.FOCUS_DOWN);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+    private boolean logFlushPending = false;
 
     private TextView tvShizuku;
     private TextView tvLog;
     private EditText etRoot, etPatch, etGame, etRel;
+    private View mainView;
     private CheckBox cbBackup;
     private Spinner spPreset;
-    private Button btnShizuku, btnStorage, btnInstall, btnRestore, btnClean, btnPack, btnMkdir, btnClear, btnDetect, btnAnti, btnDelPatch;
+    private Button btnShizuku, btnStorage, btnInstall, btnInstallOne, btnRestore, btnRestoreOne, btnClean, btnPack, btnMkdir, btnClear, btnDetect, btnAnti, btnDelPatch;
     private CheckBox cbRoot;
     private TextView tvBkHint;
     private ScrollView logScroll;
@@ -135,7 +162,7 @@ public class MainActivity extends Activity {
             Shizuku.addRequestPermissionResultListener(permListener);
         } catch (Throwable ignored) {
         }
-        log("酸败补丁助手 v3.14 已启动。");
+        log("酸败补丁助手 v3.15.5 已启动。");
         log("两条通道任选其一：① 授权 Shizuku，或在配置里勾「优先用 root」→ ② 所有文件访问 → ③ 一键安装。");
         refreshStatus();
         refreshBackupHint();
@@ -308,12 +335,16 @@ public class MainActivity extends Activity {
         // 操作卡
         LinearLayout ops = card();
         ops.addView(sectionTitle("操作"));
-        btnInstall = button("▶ 一键安装补丁", true);
+        btnInstall = button("▶ 一键安装补丁（全部）", true);
         ops.addView(btnInstall, lp(-1, -2, 0, 0, 0, 8));
+        btnInstallOne = button("▶ 安装单个补丁（自己挑）", false);
+        ops.addView(btnInstallOne, lp(-1, -2, 0, 0, 0, 8));
         btnAnti = button("🩹 反和谐安装（建 localmode.txt）", false);
         ops.addView(btnAnti, lp(-1, -2, 0, 0, 0, 8));
-        btnRestore = button("↩ 一键回滚原版", false);
+        btnRestore = button("↩ 一键回滚原版（全部）", false);
         ops.addView(btnRestore, lp(-1, -2, 0, 0, 0, 8));
+        btnRestoreOne = button("↩ 单补丁回滚（只还原选中的补丁）", false);
+        ops.addView(btnRestoreOne, lp(-1, -2, 0, 0, 0, 8));
         btnClean = button("🧹 一键清理备份（省空间）", false);
         ops.addView(btnClean, lp(-1, -2, 0, 0, 0, 8));
         btnDelPatch = button("🗑 删除已安装的补丁 zip", false);
@@ -372,6 +403,7 @@ public class MainActivity extends Activity {
         root.addView(logCard, lp(-1, -2, 0, 0, 0, 6));
 
         setContentView(outer);
+        mainView = outer;
 
         btnShizuku.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -391,6 +423,12 @@ public class MainActivity extends Activity {
                 doInstall();
             }
         });
+        btnInstallOne.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickOnePatch();
+            }
+        });
         btnClean.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -401,6 +439,12 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 confirmRestore();
+            }
+        });
+        btnRestoreOne.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmRestoreOne();
             }
         });
         btnDelPatch.setOnClickListener(new View.OnClickListener() {
@@ -899,6 +943,134 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ---------------- 单补丁回滚（只还原选中的补丁） ----------------
+
+    /**
+     * 补丁清单目录：补丁目录/.补丁清单/<包名>/。
+     * 必须放在补丁目录（应用自己建、可写），不能放进「备份文件」——那个目录由 shell
+     * 创建、属主是 shell/root，应用进程无权在其中 mkdir，会 ENOENT 导致清单永远写不上。
+     */
+    private File patchListDir(String gameStr) {
+        String rootStr = text(etRoot, DEF_ROOT);
+        String patchStr = text(etPatch, rootStr + "/补丁存放位置（zip）");
+        String pkg = pkgOf(gameStr);
+        if (pkg == null || pkg.length() == 0) pkg = "_unknown";
+        return new File(new File(patchStr, ".补丁清单"), pkg);
+    }
+
+    /** 列出可以单补丁回滚的补丁：有清单文件 + PackageName 匹配。 */
+    private void confirmRestoreOne() {
+        if (busy) {
+            toast("正在跑，别急");
+            return;
+        }
+        if (!Shell.ready()) {
+            toast("还没就绪：授权 Shizuku 或勾选 root 通道");
+            return;
+        }
+        final String gameStr = text(etGame, DEF_GAME);
+        final String rootStr = text(etRoot, DEF_ROOT);
+        File dir = patchListDir(gameStr);
+        File[] list = dir.listFiles();
+        java.util.List<File> lists = new ArrayList<File>();
+        if (list != null) {
+            java.util.Arrays.sort(list, new java.util.Comparator<File>() {
+                @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+            });
+            for (File f : list) {
+                if (f.isFile() && f.getName().endsWith(".tsv")) lists.add(f);
+            }
+        }
+        if (lists.isEmpty()) {
+            toast("还没有单补丁回滚清单：先用新版装一次补丁");
+            return;
+        }
+        final File[] options = lists.toArray(new File[0]);
+        String[] labels = new String[options.length];
+        for (int i = 0; i < options.length; i++) {
+            String n = options[i].getName();
+            labels[i] = n.substring(0, n.length() - 4); // 去掉 .tsv
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("单补丁回滚（选中项）\n只把选中补丁写进游戏的文件还原成原版，其他补丁不动。建议先退出游戏。")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        doRestoreOne(gameStr, rootStr, options[which]);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 读清单 → 生成单补丁回滚脚本 → 执行。 */
+    private void doRestoreOne(final String gameStr, final String rootStr, final File listFile) {
+        final List<String> rels = new ArrayList<String>();
+        BufferedReader r = null;
+        try {
+            r = new BufferedReader(new InputStreamReader(new FileInputStream(listFile), "UTF-8"));
+            String line;
+            while ((line = r.readLine()) != null) {
+                line = line.trim();
+                if (line.length() > 0) rels.add(line);
+            }
+        } catch (Throwable e) {
+            toast("读补丁清单失败：" + e.getMessage());
+            return;
+        } finally {
+            try { if (r != null) r.close(); } catch (Throwable ignored) {}
+        }
+        if (rels.isEmpty()) {
+            toast("这份清单是空的，没东西可回滚");
+            return;
+        }
+        savePrefs();
+        startWorker(new Runnable() {
+            @Override
+            public void run() {
+                String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new Date());
+                File bk = backupOrig(rootStr, gameStr);
+                File logDir = new File(rootStr, "操作日志");
+                if (!logDir.isDirectory() && !logDir.mkdirs()) logDir = getFilesDir();
+                File logFile = new File(logDir, "restoreone_" + stamp + ".log");
+                File script = new File(scriptDir(), "restoreone_" + stamp + ".sh");
+                boolean direct = Shell.uid() == 0;
+                String patchName = listFile.getName();
+                if (patchName.endsWith(".tsv")) patchName = patchName.substring(0, patchName.length() - 4);
+                log("单补丁回滚 ← " + patchName + "（" + rels.size() + " 个文件）");
+                fileLog(logFile, "单补丁回滚：" + patchName);
+                fileLog(logFile, "游戏目录：" + gameStr);
+                try {
+                    writeText(script, Patcher.buildRestoreOneScript(new File(gameStr), bk, logFile, direct, rels));
+                    script.setReadable(true, false);
+                } catch (IOException e) {
+                    log("✗ 生成脚本失败: " + e.getMessage());
+                    return;
+                }
+                int rc = runAndTail(script, logFile);
+                script.delete();
+                if (rc == 0) {
+                    int back = numFromLog(logFile, "还原 (\\d+) 个");
+                    int miss = numFromLog(logFile, "无备份 (\\d+) 个");
+                    log("单补丁回滚结束（明细见日志）。");
+                    doneDialog("单补丁回滚完成",
+                            "补丁：" + patchName + "\n"
+                                    + (back < 0 ? "已按备份还原。" : ("已还原 " + back + " 个文件。"))
+                                    + (miss > 0 ? "\n其中 " + miss + " 个没有原版备份（安装时游戏里本就没有），已跳过。" : "")
+                                    + "\n\n只还原了这个补丁，其他补丁没动。\n重开游戏后生效。\n详细日志：" + logFile.getName(),
+                            gameStr);
+                } else if (rc == 3) {
+                    log("✗ 游戏目录不存在，先点「🔍 自动探测」确认路径。");
+                } else if (rc == 4) {
+                    log("✗ 备份目录不存在，没东西可回滚。");
+                } else {
+                    log("✗ 单补丁回滚失败，退出码 " + rc);
+                }
+                log("日志: " + logFile.getAbsolutePath());
+            }
+        });
+    }
+
     /** 反和谐安装：只在游戏 files 下建一个空的 localmode.txt。 */
     private void doAnti() {
         if (busy) {
@@ -996,11 +1168,6 @@ public class MainActivity extends Activity {
         if (n > 0) postLog("已清理临时残留 " + n + " 项");
     }
 
-
-
-
-
-
     /**
      * files 根目录里的音频/图片是玩家自己放的（语音包、截图），不进资源清单，
      * 免得补丁里的同名文件把它们当成游戏资源覆盖掉。data/ 与 flies/ 下的不算。
@@ -1025,7 +1192,7 @@ public class MainActivity extends Activity {
         File idx = new File(tmpRoot, ".gidx");
         idx.delete();
         File sh = new File(tmpRoot, "idx_" + System.currentTimeMillis() + ".sh");
-        // v3.14：data 与 flies 两个目录 + files 根目录一层的文件。
+        // v3.14.3：data 目录 + files 根目录一层的文件（flies 是误建，不再扫）。
         // localmode.txt、server_assetslist.json 这类就放在根目录，漏扫会被误判成“游戏里没有”。
         String body = Patcher.buildGameRelScript(gameStr, idx);
         try {
@@ -1070,6 +1237,9 @@ public class MainActivity extends Activity {
         // CAB 索引：有缓存就直接用；没有才建（首次会提示等 1~2 分钟）
         Map<String, List<String>> cabMap = loadCabIndex(gameStr, tmpRoot, rootStr);
 
+        // 清单映射：直接读游戏里的两份 assetslist，摊平成 name → 路径 的反查表
+        File manifestTsv = loadManifestTsv(gameStr, tmpRoot);
+
         // 新建路径的首级校验：只允许写进游戏 files 下真实存在的一级目录
         Set<String> roots = gameTopDirs(gameStr, tmpRoot);
         blog("[定位] 游戏一级目录：" + (roots.isEmpty() ? "(没列到，新建路径不做首级校验)" : roots.toString()));
@@ -1080,7 +1250,7 @@ public class MainActivity extends Activity {
             public void onProgress(String message) {
                 postLog(message);
             }
-        }, report, roots, new Patcher.Confirm() {
+        }, report, roots, manifestTsv, new File(gameStr), new Patcher.Confirm() {
             @Override
             public boolean confirmNew(List<String> paths) {
                 // 汇总弹窗：一次列全，点是全部新建，点否只跳过这些新增
@@ -1111,6 +1281,42 @@ public class MainActivity extends Activity {
      * 应用进程看不到 Android/data，只能让 shell 列；拿不到就返回空集合，
      * 此时不做首级校验，路径合法性仍由 Patcher.canCreateNew 兜住。
      */
+    /** 本次运行内已摊平的游戏清单（按游戏目录缓存，多个补丁共用一次扫描）。 */
+    private final Map<String, File> manifestTsvCache = new HashMap<String, File>();
+
+    /**
+     * 让 shell 把游戏目录里的 local_assetslist.json / server_assetslist.json 摊平成
+     * 「每行一个相对路径」的临时表（v3.14.2）。
+     *
+     * 应用进程读不到 Android/data，只能让 shell 去读；不导出用户可见的副本，
+     * 只落在临时目录，本次运行内复用。
+     */
+    private File loadManifestTsv(String gameStr, File tmpRoot) {
+        File cached = manifestTsvCache.get(gameStr);
+        if (cached != null) return cached.isFile() ? cached : null;
+        File out = new File(tmpRoot, ".gmanifest.tsv");
+        out.delete();
+        File sh = new File(tmpRoot, "man_" + System.currentTimeMillis() + ".sh");
+        try {
+            writeText(sh, Patcher.buildManifestScript(gameStr, out));
+            sh.setReadable(true, false);
+            Shell.runScript(sh.getAbsolutePath());
+        } catch (Throwable e) {
+            blog("[清单] ✗ 读游戏清单失败：" + e);
+        }
+        sh.delete();
+        if (out.isFile() && out.length() > 0) {
+            blog("[清单] 已读取游戏清单（摊平 " + (out.length() / 1024) + " KB）→ " + out.getName());
+            manifestTsvCache.put(gameStr, out);
+            return out;
+        }
+        blog("[清单] 游戏目录里没有可用的 local_assetslist.json / server_assetslist.json，"
+                + "本次不做清单映射（仍按精确路径 / 同名 / CAB 定位）");
+        out.delete();
+        manifestTsvCache.put(gameStr, new File(tmpRoot, ".gmanifest.missing"));
+        return null;
+    }
+
     private Set<String> gameTopDirs(String gameStr, File tmpRoot) {
         Set<String> out = new HashSet<String>();
         File lst = new File(tmpRoot, ".groot");
@@ -1127,14 +1333,22 @@ public class MainActivity extends Activity {
             log("! 列游戏一级目录失败：" + e);
         }
         sh.delete();
+        Set<String> ignored = new HashSet<String>();
         try {
             for (String line : readText(lst).split("\n")) {
                 line = line.trim();
-                if (line.length() > 0) out.add(line);
+                if (line.length() == 0) continue;
+                // v3.14.3：files 下再建 files、以及 flies 都是历史误建，不当合法一级目录
+                if (Patcher.isMisBuiltRoot(line)) { ignored.add(line); continue; }
+                out.add(line);
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable ignored2) {
         }
         lst.delete();
+        if (!ignored.isEmpty()) {
+            blog("[定位] 忽略历史误建目录：" + ignored
+                    + "（删掉后游戏正常、修复资源也不重建，已按非官方结构处理）");
+        }
         return out;
     }
 
@@ -1202,6 +1416,132 @@ public class MainActivity extends Activity {
         return yes[0];
     }
 
+    // ---------------- 重复替换（同一游戏文件被多个补丁写入）检测 ----------------
+
+    /**
+     * 读取「已装映射」：游戏内相对路径 → 之前写入它的补丁名。
+     * 数据源是单补丁回滚用的 .补丁清单/<包名>/*.tsv（每个文件一行相对路径）。
+     * 只统计本次目标包名；读不到就返回空表（不拦安装）。
+     */
+    private Map<String, String> loadClaimed(String gameStr) {
+        Map<String, String> m = new HashMap<String, String>();
+        File dir = patchListDir(gameStr);
+        File[] list = dir.listFiles();
+        if (list == null) return m;
+        for (File f : list) {
+            if (f == null || !f.isFile() || !f.getName().endsWith(".tsv")) continue;
+            String patchName = f.getName().substring(0, f.getName().length() - 4);
+            BufferedReader r = null;
+            try {
+                r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                String line;
+                while ((line = r.readLine()) != null) {
+                    line = line.trim();
+                    if (line.length() > 0) m.put(line, patchName);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try {
+                    if (r != null) r.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return m;
+    }
+
+    /**
+     * 检测当前补丁 useStage 里要写入的游戏路径，是否被 claimed 里的其它补丁占用。
+     * 返回「冲突文件 → 之前占用它的补丁名」；只保留和本次 patchName 不同的记录。
+     */
+    private Map<String, String> findConflicts(File useStage, Map<String, String> claimed, String patchName) {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        if (useStage == null || !useStage.isDirectory()) return out;
+        List<String> rels = new ArrayList<String>();
+        collectRel(useStage, "", rels);
+        for (String rel : rels) {
+            String owner = claimed.get(rel);
+            if (owner != null && !owner.equals(patchName)) out.put(rel, owner);
+        }
+        return out;
+    }
+
+    /**
+     * 冲突确认弹窗（工作线程调用，阻塞等待用户选择）。
+     * 返回：0=保留之前（从本次里剔除这些冲突文件）、1=用当前补丁覆盖、2=整个补丁跳过。
+     */
+    private int confirmConflict(final String patchName, final Map<String, String> conflicts) {
+        if (conflicts == null || conflicts.isEmpty()) return 1;
+        if (isFinishing()) return 0;
+        final int[] choice = new int[]{-1};
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("补丁「").append(patchName).append("」和之前装的补丁重复替换了 ")
+                            .append(conflicts.size()).append(" 个游戏文件：\n");
+                    int i = 0;
+                    for (Map.Entry<String, String> e : conflicts.entrySet()) {
+                        if (i >= 10) {
+                            sb.append("\n  ……还有 ").append(conflicts.size() - i).append(" 个");
+                            break;
+                        }
+                        sb.append("\n  • ").append(e.getKey()).append("  ← 之前由「")
+                                .append(e.getValue()).append("」写入");
+                        i++;
+                    }
+                    sb.append("\n\n【保留之前的】剔除这些重复文件，其余照装（推荐，避免来回覆盖）；\n")
+                            .append("【用当前覆盖】以本补丁为准覆盖这些文件；\n")
+                            .append("【整个跳过】这个补丁一个都不装。");
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("发现重复替换")
+                            .setMessage(sb.toString())
+                            .setCancelable(false)
+                            .setPositiveButton("用当前覆盖", new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) { choice[0] = 1; latch.countDown(); }
+                            })
+                            .setNeutralButton("保留之前的", new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) { choice[0] = 0; latch.countDown(); }
+                            })
+                            .setNegativeButton("整个跳过", new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) { choice[0] = 2; latch.countDown(); }
+                            })
+                            .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                                @Override public void onDismiss(DialogInterface d) { latch.countDown(); }
+                            })
+                            .show();
+                } catch (Throwable t) {
+                    log("! 冲突弹窗打不开，按「保留之前的」处理：" + t);
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return choice[0] < 0 ? 0 : choice[0];
+    }
+
+    /** 从 useStage 里删除指定的冲突文件（相对路径），使本次不再写入它们。 */
+    private void dropConflictFiles(File useStage, Set<String> rels) {
+        for (String rel : rels) {
+            File f = new File(useStage, rel);
+            if (f.isFile()) f.delete();
+        }
+    }
+
+    /** 把 useStage 里实际要写入的游戏路径登记进 claimed，供后续补丁检测重复。 */
+    private void markClaimed(File useStage, Map<String, String> claimed, String patchName) {
+        if (useStage == null || !useStage.isDirectory()) return;
+        List<String> rels = new ArrayList<String>();
+        collectRel(useStage, "", rels);
+        for (String rel : rels) claimed.put(rel, patchName);
+    }
+
     /**
      * 加载游戏 CAB 索引（缓存优先）。
      *
@@ -1225,8 +1565,8 @@ public class MainActivity extends Activity {
 
         blog("[索引] 包名 " + (pkg == null ? "(未知)" : pkg) + "  目录 " + dir.getAbsolutePath());
 
-        // v3.13：data 与 flies 两个目录的 mtime 相加，任一变动都会让缓存失效重建
-        long gameMtime = dirMtime(gameStr + "/data", tmpRoot) + dirMtime(gameStr + "/flies", tmpRoot);
+        // v3.14.3：只看 data 的 mtime（flies 已确认是误建，不再参与）
+        long gameMtime = dirMtime(gameStr + "/data", tmpRoot);
         if (tsv.isFile() && meta.isFile()) {
             String m;
             try {
@@ -1242,7 +1582,7 @@ public class MainActivity extends Activity {
                 }
                 blog("[索引] 缓存存在但内容为空，重建");
             } else {
-                blog("[索引] 缓存失效（data+flies mtime=" + gameMtime + " 与记录不符），重建");
+                blog("[索引] 缓存失效（data mtime=" + gameMtime + " 与记录不符），重建");
             }
         } else {
             blog("[索引] 该渠道服还没有索引，开始建表");
@@ -1388,7 +1728,25 @@ public class MainActivity extends Activity {
         new File(getFilesDir(), "index_result.tsv").delete();
         new File(getFilesDir(), "index_result.chk").delete();
         File sh = new File(tmpRoot, "cab_" + System.currentTimeMillis() + ".sh");
-        String body = Patcher.buildCabIndexScript(gameStr, raw, true);
+        // v3.15.1：root 通道改走 /data/media/0 直连。日志实测 /storage 视图每文件约 30ms
+        // （875s / 28515 行），瓶颈是 FUSE 而不是 fork；root 能直接读 /data/media/0，
+        // Shizuku（uid=2000）读不了，所以只在本身份是 root 时切换。
+        String scanGameStr = gameStr;
+        if (Shell.usingRoot()) {
+            String p2 = gameStr;
+            if (p2.startsWith("/storage/emulated/0")) {
+                p2 = "/data/media/0" + p2.substring("/storage/emulated/0".length());
+            } else if (p2.startsWith("/sdcard/")) {
+                p2 = "/data/media/0" + p2.substring("/sdcard".length());
+            } else if (p2.startsWith("/storage/self/primary")) {
+                p2 = "/data/media/0" + p2.substring("/storage/self/primary".length());
+            }
+            if (!p2.equals(gameStr)) {
+                scanGameStr = p2;
+                blog("[索引] root 通道改走直连路径（绕开 FUSE）：" + p2);
+            }
+        }
+        String body = Patcher.buildCabIndexScript(scanGameStr, raw, true);
         try {
             writeText(sh, body);
             sh.setReadable(true, false);
@@ -1437,6 +1795,19 @@ public class MainActivity extends Activity {
         try {
             runner.join(2000);
         } catch (InterruptedException ignored) {
+        }
+
+        // v3.15.2：把脚本写的快路径状态打出来，日志里能直接看到走的是原生还是回退
+        File statusFile = new File(raw.getAbsolutePath() + ".status");
+        if (statusFile.isFile()) {
+            try {
+                for (String line : readText(statusFile).split("\n")) {
+                    line = line.trim();
+                    if (line.length() > 0) blog("[索引] " + line);
+                }
+            } catch (Throwable ignored) {
+            }
+            statusFile.delete();
         }
 
         long cost = (System.currentTimeMillis() - t0) / 1000L;
@@ -1511,7 +1882,7 @@ public class MainActivity extends Activity {
         }
 
         Map<String, List<String>> m = new HashMap<String, List<String>>();
-        String prefix = gameStr + "/";
+        String prefix = scanGameStr + "/";   // 与扫描根一致，才能把绝对路径剥成相对路径
         StringBuilder out = new StringBuilder(256 * 1024);
         try {
             for (String line : readText(srcOut).split("\n")) {
@@ -1617,10 +1988,160 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    /** 安装单个 zip（在线补丁用），返回脚本退出码。 */
+    private int runOneZip(File zip, String rootStr, String gameStr, boolean backup) {
+        File root = new File(rootStr);
+        File logDir = new File(root, "操作日志");
+        logDir.mkdirs();
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new Date());
+        File logFile = new File(logDir, "install_" + stamp + ".log");
+        File tmpRoot = new File(root, "临时解压");
+        tmpRoot.mkdirs();
+        pruneTmp(tmpRoot);
+        File backupBase = backup ? backupOrig(rootStr, gameStr) : null;
 
+        fileLog(logFile, "补丁目录：" + zip.getParent());
+        fileLog(logFile, "游戏目录：" + gameStr);
+        fileLog(logFile, "来源：在线下载");
 
+        File stage = new File(tmpRoot, stamp + "_1");
+        deleteRecursive(stage);
+        int n;
+        try {
+            n = Patcher.extract(zip, stage, new Patcher.Progress() {
+                @Override
+                public void onProgress(String message) {
+                    postLog(message);
+                }
+            });
+        } catch (IOException e) {
+            log("✗ 解压失败: " + e.getMessage());
+            fileLog(logFile, "✗ 解压失败: " + e.getMessage());
+            deleteRecursive(stage);
+            return -1;
+        }
+        log("解压完成：" + n + " 个文件");
+        fileLog(logFile, "解压完成：" + n + " 个文件");
 
+        List<String> skipped = new ArrayList<String>();
+        lastSkip = skipped;   // 给完成弹窗提示用
+        File useStage = mapStage(stage, tmpRoot, gameStr, stamp + "_1", rootStr, skipped);
+        if (useStage == null) {
+            log("✗ 这个补丁里没有能装的文件，已跳过");
+            fileLog(logFile, "✗ 这个补丁里没有能装的文件，已跳过");
+            deleteRecursive(stage);
+            return -2;
+        }
+        fileLog(logFile, "已按游戏路径重排（定位见下）");
 
+        // 重复替换检测（单补丁安装 / 在线下载同样提醒）
+        Map<String, String> claimed = loadClaimed(gameStr);
+        Map<String, String> conflicts = findConflicts(useStage, claimed, zip.getName());
+        if (!conflicts.isEmpty()) {
+            blog("⚠ 重复替换：" + zip.getName() + " 与之前补丁重叠 " + conflicts.size() + " 个文件");
+            int choice = confirmConflict(zip.getName(), conflicts);
+            if (choice == 2) {
+                blog("↷ 整个跳过：" + zip.getName());
+                deleteRecursive(stage);
+                if (useStage != null && !useStage.equals(stage)) deleteRecursive(useStage);
+                return -2;
+            } else if (choice == 0) {
+                dropConflictFiles(useStage, conflicts.keySet());
+                blog("✓ 保留之前：从「" + zip.getName() + "」剔除 " + conflicts.size() + " 个重复文件");
+                if (!hasAnyFile(useStage)) {
+                    blog("⊘ 剔除后没有可装文件，跳过：" + zip.getName());
+                    deleteRecursive(stage);
+                    deleteRecursive(useStage);
+                    return -2;
+                }
+            } else {
+                blog("✓ 用当前覆盖：" + zip.getName() + " 覆盖 " + conflicts.size() + " 个文件");
+            }
+        }
+        markClaimed(useStage, claimed, zip.getName());
+
+        File script = new File(tmpRoot, "run_" + stamp + "_1.sh");
+        boolean direct = Shell.uid() == 0;
+        try {
+            writeText(script, Patcher.buildInstallScript(zip.getName(), useStage, new File(gameStr),
+                    backupBase, logFile, direct));
+            script.setReadable(true, false);
+        } catch (IOException e) {
+            log("✗ 生成脚本失败: " + e.getMessage());
+            deleteRecursive(stage);
+            return -1;
+        }
+        log("开始部署（" + Shell.desc() + " → " + gameStr + "）…");
+        int rc = runAndTail(script, logFile);
+        log("退出码: " + rc);
+        fileLog(logFile, "退出码: " + rc);
+        if (rc == 0) {
+            int wrote = numFromLog(logFile, "合计 (\\d+) 个文件");
+            markInstalled(zip.getParentFile(), zip, gameStr, wrote, useStage);
+        }
+        deleteRecursive(stage);
+        if (useStage != null && !useStage.equals(stage)) deleteRecursive(useStage);
+        script.delete();
+        return rc;
+    }
+        /** 安装单个补丁：从补丁目录里挑一个 zip，走和在线下载相同的单包安装流程。 */
+    private void pickOnePatch() {
+        if (busy) {
+            toast("正在跑，别急");
+            return;
+        }
+        if (!Shell.ready()) {
+            toast("还没就绪：授权 Shizuku 或勾选 root 通道");
+            return;
+        }
+        final String rootStr = text(etRoot, DEF_ROOT);
+        final String patchStr = text(etPatch, rootStr + "/补丁存放位置（zip）");
+        final String gameStr = text(etGame, DEF_GAME);
+        final File patchDir = new File(patchStr);
+        final List<File> zips = Patcher.listPatches(patchDir);
+        if (zips.isEmpty()) {
+            toast("补丁目录里没有 zip");
+            log("! 补丁目录里没有 zip：" + patchStr);
+            return;
+        }
+        String[] labels = new String[zips.size()];
+        for (int i = 0; i < zips.size(); i++) labels[i] = zips.get(i).getName();
+        new AlertDialog.Builder(this)
+                .setTitle("安装单个补丁\n只装选中的这一个补丁，其它不动。")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        final File zip = zips.get(which);
+                        startWorker(new Runnable() {
+                            @Override
+                            public void run() {
+                                log("=== 单补丁安装：" + zip.getName() + " ===");
+                                int rc = runOneZip(zip, rootStr, gameStr, cbBackup.isChecked());
+                                if (rc == 0) {
+                                    doneDialog("安装完成",
+                                            "已安装：" + zip.getName() + "\n\n游戏目录：\n" + gameStr
+                                                    + "\n\n可以打开游戏验证了。", gameStr);
+                                } else if (rc == -2) {
+                                    log("✗ 这个补丁没有能装的文件。");
+                                    doneDialog("没有可安装的文件",
+                                            "补丁「" + zip.getName() + "」里的文件在当前游戏里找不到对应目标，"
+                                            + "已跳过，什么都没改动。\n\n常见原因：\n"
+                                            + "· 这个补丁和游戏版本不匹配（资源改名了）\n"
+                                            + "· 资源索引是旧的，试试「重建索引」后再装\n\n"
+                                            + "详情看运行日志。", gameStr);
+                                } else {
+                                    log("✗ 安装失败，退出码 " + rc + "，请看日志。");
+                                    doneDialog("安装失败",
+                                            "补丁「" + zip.getName() + "」安装失败（退出码 " + rc + "）。\n\n"
+                                            + "详情看运行日志。", gameStr);
+                                }
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
 
     private void doInstall() {
         if (busy) {
@@ -1685,6 +2206,7 @@ public class MainActivity extends Activity {
                 blog("共 " + zips.size() + " 个补丁待处理");
 
                 final List<String> skippedAll = new ArrayList<String>();
+                final Map<String, String> claimed = loadClaimed(gameStr); // 游戏路径 → 之前写入它的补丁
                 int index = 0;
                 for (File zip : zips) {
                     index++;
@@ -1716,6 +2238,32 @@ public class MainActivity extends Activity {
                         continue;
                     }
 
+                    // 重复替换检测：本次要写的文件是否被之前的补丁占用
+                    Map<String, String> conflicts = findConflicts(useStage, claimed, zip.getName());
+                    if (!conflicts.isEmpty()) {
+                        blog("⚠ 重复替换：" + zip.getName() + " 与之前补丁重叠 " + conflicts.size() + " 个文件");
+                        int choice = confirmConflict(zip.getName(), conflicts);
+                        if (choice == 2) {
+                            blog("↷ 整个跳过：" + zip.getName());
+                            deleteRecursive(stage);
+                            if (useStage != null && !useStage.equals(stage)) deleteRecursive(useStage);
+                            continue;
+                        } else if (choice == 0) {
+                            dropConflictFiles(useStage, conflicts.keySet());
+                            blog("✓ 保留之前：从「" + zip.getName() + "」剔除 " + conflicts.size() + " 个重复文件");
+                            if (!hasAnyFile(useStage)) {
+                                blog("⊘ 剔除后没有可装文件，跳过：" + zip.getName());
+                                deleteRecursive(stage);
+                                deleteRecursive(useStage);
+                                continue;
+                            }
+                        } else {
+                            blog("✓ 用当前覆盖：" + zip.getName() + " 覆盖 " + conflicts.size() + " 个文件");
+                        }
+                    }
+                    // 登记本次实际写入的文件，供后面补丁继续检测
+                    markClaimed(useStage, claimed, zip.getName());
+
                     File script = new File(tmpRoot, "run_" + stamp + "_" + index + ".sh");
                     boolean direct = Shell.uid() == 0;
                     String body = Patcher.buildInstallScript(zip.getName(), useStage, new File(gameStr),
@@ -1733,7 +2281,7 @@ public class MainActivity extends Activity {
                     if (rc == 0) {
                         // 从本次日志里数出成功写入的文件数，一并记进清单
                         int wrote = numFromLog(logFile, "合计 (\\d+) 个文件");
-                        markInstalled(patchDir, zip, gameStr, wrote);
+                        markInstalled(patchDir, zip, gameStr, wrote, useStage);
                     }
                     deleteRecursive(stage);
                     if (useStage != null && !useStage.equals(stage)) deleteRecursive(useStage);
@@ -1952,6 +2500,7 @@ public class MainActivity extends Activity {
 
     private void setButtonsEnabled(boolean enabled) {
         btnInstall.setEnabled(enabled);
+        if (btnInstallOne != null) btnInstallOne.setEnabled(enabled);
         btnPack.setEnabled(enabled);
         btnMkdir.setEnabled(enabled);
         btnDetect.setEnabled(enabled);
@@ -1987,14 +2536,10 @@ public class MainActivity extends Activity {
         String ts = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
         logBuf.append("[").append(ts).append("] ").append(line).append("\n");
         if (logBuf.length() > 40000) logBuf.delete(0, logBuf.length() - 30000);
-        tvLog.setText(logBuf.toString());
-        if (logScroll != null) {
-            logScroll.post(new Runnable() {
-                @Override
-                public void run() {
-                    logScroll.fullScroll(View.FOCUS_DOWN);
-                }
-            });
+        // 节流合并刷新：高频日志下避免每行都全量 setText 卡主线程
+        if (!logFlushPending) {
+            logFlushPending = true;
+            ui.postDelayed(logFlush, 120L);
         }
     }
 
@@ -2190,6 +2735,47 @@ public class MainActivity extends Activity {
      */
     private void markInstalled(File patchDir, File zip) {
         markInstalled(patchDir, zip, text(etGame, DEF_GAME), -1);
+    }
+
+    /** 安装成功后额外记录这个补丁写入了哪些游戏文件（供单补丁回滚用）。 */
+    private void markInstalled(File patchDir, File zip, String gameStr, int written, File useStage) {
+        markInstalled(patchDir, zip, gameStr, written);
+        recordPatchFiles(patchDir, zip, gameStr, useStage);
+    }
+
+    /** 把这个 zip 对应的 useStage 相对路径写成清单：补丁目录/.补丁清单/<包名>/<zip名>.tsv。 */
+    private void recordPatchFiles(File patchDir, File zip, String gameStr, File useStage) {
+        if (useStage == null || !useStage.isDirectory()) return;
+        final List<String> rels = new ArrayList<String>();
+        collectRel(useStage, "", rels);
+        if (rels.isEmpty()) return;
+        File dir = patchListDir(gameStr);
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+            blog("⚠ 补丁清单目录建不出来：" + dir.getAbsolutePath());
+            return;
+        }
+        File list = new File(dir, zip.getName() + ".tsv");
+        StringBuilder sb = new StringBuilder();
+        for (String rel : rels) sb.append(rel).append('\n');
+        try {
+            writeText(list, sb.toString());
+            blog("[补丁清单] 已记录 " + rels.size() + " 个文件 → " + list.getName());
+        } catch (IOException e) {
+            blog("⚠ 写补丁清单失败（单补丁回滚将不可用）: " + e.getMessage());
+        }
+    }
+
+    /** 递归收集目录下的相对路径（/ 分隔）。 */
+    private void collectRel(File dir, String base, List<String> acc) {
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        java.util.Arrays.sort(list, new java.util.Comparator<File>() {
+            @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
+        for (File f : list) {
+            if (f.isDirectory()) collectRel(f, base + f.getName() + "/", acc);
+            else if (!f.getName().equals(".plist")) acc.add(base + f.getName());
+        }
     }
 
     private void markInstalled(File patchDir, File zip, String gameStr, int written) {

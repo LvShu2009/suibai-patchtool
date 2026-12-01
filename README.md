@@ -2,9 +2,9 @@
 
 给手机游戏 **《300大作战》** 用的补丁安装工具。通过 **Shizuku**（无线调试 / root 启动均可）或**设备 root** 直接写入游戏的 `Android/data/<包名>/files`，带原版备份与一键回滚。
 
-当前版本：**v3.16.1**（versionCode 42）
+当前版本：**v3.16.3**（versionCode 44）
 
-> 最新本地版下载：[patchtool-lite-v3.16.1.apk](dist/patchtool-lite-v3.16.1.apk)（纯本地、无联网、无统计）
+> 最新本地版下载：[patchtool-lite-v3.16.3.apk](dist/patchtool-lite-v3.16.3.apk)（纯本地、无联网、无统计）
 
 > 本版为**纯本地版**：不申请 `INTERNET` 与 `ACCESS_NETWORK_STATE` 权限，不含在线补丁按钮、WebView 在线中心或任何第三方补丁站点地址。
 > 所有补丁都由你手动放进 `补丁存放位置（zip）/` 后安装。
@@ -93,6 +93,8 @@ LvShu/酸败补丁/
 ```
 
 ## 版本历史
+- **v3.16.3 本地版**：CAB 身份定位修复——跳过 `archive:/` 依赖引用，补丁源文件头部无裸 CAB 时读全文回退，解决同名多文件（如 `322_0.assetbundle`）定位错文件的问题。
+- **v3.16.2**：源码同步；修复构建时漏打包 Shizuku provider 导致启动闪退。
 
 - **v3.15.4 本地版**：修掉 v3.15.3 闪退（d8 漏了 Shizuku 四个 jar，`ShizukuProvider` 不在 dex）；业务修复同 v3.15.3。
 - **v3.16.0-lite（新增）**：去掉原生 C 扫描（`cabscan-arm64`+`cabscan-armv7` 约 6.2MB），APK 2.58MB→117KB，Java 逻辑同 v3.15.4，建表自动回退旧 shell 管线。
